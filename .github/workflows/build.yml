@@ -1,174 +1,190 @@
-name: Folfy build from zip
+name: Build Folfy TikTok
 
-# Положите этот файл в репозиторий как .github/workflows/build.yml
-# и закиньте архив folfy-tiktok-mod.zip в корень репозитория.
-# Workflow сам найдёт архив, распакует его и соберёт APK.
+# Собирает мод из официального APK TikTok. Указывать ничего не нужно:
+# воркфлоу сам скачает универсальный APK TikTok — сначала закреплённую
+# проверенную версию (47.9.3 с Aptoide), если она недоступна, — последнюю.
+#
+# Хотите собрать из своего APK? Любой из вариантов:
+#   - положите файл в корень репозитория под именем tiktok.apk
+#     (больше 100 МБ — через Git LFS, воркфлоу сам его заберёт);
+#   - при ручном запуске заполните apk_url — прямая ссылка на APK.
+#
+# Обновления и бейджи мод читает из этого же репозитория: FOLFY_REPO
+# передаёт воркфлоу, поэтому не переименовывайте репозиторий молча.
 
 on:
-  push:
-    branches: [main, master]
-    paths:
-      - '*.zip'
   workflow_dispatch:
     inputs:
-      tiktok_version:
-        description: 'TikTok version to patch (see compat/ inside the zip)'
+      apk_url:
+        description: "Необязательно: своя ссылка на APK TikTok (иначе скачается сам)"
         required: false
-        default: '48.0.4'
+        default: ""
+      accent:
+        description: "Необязательно: акцент RRGGBB, например 20D5EC. Пусто — розовый TikTok"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+    branches:
+      - main
+      - master
 
 permissions:
   contents: write
 
-defaults:
-  run:
-    shell: bash
-
 jobs:
   build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      TIKTOK_VERSION: ${{ github.event.inputs.tiktok_version || '48.0.4' }}
-      RUSTUP_TOOLCHAIN: 1.97.1
-      CARGO_PROFILE_TEST_DEBUG: '0'
-    outputs:
-      tiktok-version: ${{ steps.profile.outputs.version }}
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out
+        uses: actions/checkout@v4
         with:
-          persist-credentials: false
+          lfs: true
 
-      - name: Locate source zip
-        id: zip
+      - name: Unpack the Folfy archive
         run: |
-          shopt -s nullglob
+          set -euo pipefail
+          # Архив с исходниками: годятся оба варианта — zip в корне
+          # репозитория или уже распакованные файлы.
+          shopt -s nullglob dotglob
           zips=(*.zip)
-          if (( ${#zips[@]} == 0 )); then
-            echo "No .zip archive in repository root. Upload folfy-tiktok-mod.zip." >&2
-            exit 1
+          if [ ${#zips[@]} -gt 0 ]; then
+            for z in "${zips[@]}"; do
+              echo "unpacking $z"
+              unzip -oq "$z" -d unpacked
+            done
+            # если внутри был один верхний каталог — поднять его содержимое;
+            # .github пропускаем: в репозитории уже стоит свой workflow
+            inner=$(find unpacked -mindepth 1 -maxdepth 2 -name build.sh -printf '%h\n' | head -1)
+            if [ -n "${inner:-}" ]; then
+              for f in "$inner"/*; do
+                base=$(basename "$f")
+                if [ "$base" = ".github" ]; then continue; fi
+                mv -f "$f" .
+              done
+              rm -rf unpacked
+            fi
           fi
-          if (( ${#zips[@]} > 1 )); then
-            printf 'Multiple zips found, keep only one: %s\n' "${zips[*]}" >&2
-            exit 1
-          fi
-          echo "zip=${zips[0]}" >> "$GITHUB_OUTPUT"
+          test -f build.sh || { echo "::error::build.sh не найден — проверьте, что архив загружен"; exit 1; }
+          echo "dir ready"
 
-      - name: Unpack source zip
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python
         run: |
-          zip="${{ steps.zip.outputs.zip }}"
-          # Распаковываем поверх воркспейса, но не трогаем workflow-файлы репозитория.
-          unzip -o "$zip" -x '.github/workflows/*' >/dev/null
-          rm -f "$zip"
-          test -f Cargo.toml || { echo 'Cargo.toml missing after unpack' >&2; exit 1; }
-          test -f "compat/$TIKTOK_VERSION.json" || { echo "compat/$TIKTOK_VERSION.json missing" >&2; exit 1; }
-          test -f .github/tiktok-sources.json || { echo '.github/tiktok-sources.json missing' >&2; exit 1; }
+          python3 -m pip install --upgrade pip
+          python3 -m pip install Pillow
 
-      - name: Select compatibility profile
-        id: profile
+      - name: Prepare a keystore (optional)
         run: |
-          [[ "$TIKTOK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          profile="$GITHUB_WORKSPACE/compat/$TIKTOK_VERSION.json"
-          test -f "$profile" || { echo "Unknown TikTok version: $TIKTOK_VERSION" >&2; exit 1; }
-          echo "FOLFY_PROFILE=$profile" >> "$GITHUB_ENV"
-          echo "version=$TIKTOK_VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Install Rust toolchain
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android --target armv7-linux-androideabi
-
-      - name: Check Rust sources
-        run: cargo test --locked
-
-      - name: Prepare Android tools
-        env:
-          BUILD_TOOLS: 35.0.0
-          NDK_VERSION: 27.2.12479018
-        run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION" >/dev/null
-          echo "$ANDROID_HOME/build-tools/$BUILD_TOOLS" >> "$GITHUB_PATH"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-
-      - name: Download and verify original TikTok APK
-        run: |
-          package=com.zhiliaoapp.musically
-          apk="$RUNNER_TEMP/tiktok.apk"
-          source=$(jq -ce --arg version "$TIKTOK_VERSION" '.[$version] // error("Unknown TikTok APK: " + $version)' .github/tiktok-sources.json)
-          code=$(jq -er '.versionCode' <<< "$source")
-          digest=$(jq -er '.sha256' <<< "$source")
-          curl --fail --location --retry 3 -o "$apk" "https://d.apkpure.net/b/APK/$package?versionCode=$code"
-          printf '%s  %s\n' "$digest" "$apk" | sha256sum --check
-          apksigner verify "$apk"
-
-      - name: Build, sign and verify Folfy APK
-        env:
-          DEX_JOBS: max
-          FOLFY_CI_DEX_CACHE: ${{ runner.temp }}/folfy-host-dex
-          FOLFY_GIT_LABEL: autobuild
-          KEYSTORE_BASE64: ${{ secrets.FOLFY_KEYSTORE_BASE64 }}
-          SIGN_KEY_ALIAS: ${{ secrets.FOLFY_KEY_ALIAS }}
-          SIGN_STOREPASS: ${{ secrets.FOLFY_STOREPASS }}
-          SIGN_KEYPASS: ${{ secrets.FOLFY_KEYPASS }}
-        run: |
-          umask 077
-          mkdir -p "$FOLFY_CI_DEX_CACHE"
-          export SIGN_KEYSTORE="$RUNNER_TEMP/folfy.keystore"
-          trap 'rm -f "$SIGN_KEYSTORE"' EXIT
-          if [[ -n "${KEYSTORE_BASE64:-}" ]]; then
-            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$SIGN_KEYSTORE"
-            test -s "$SIGN_KEYSTORE"
+          set -euo pipefail
+          if [ -n "${FOLFY_KEYSTORE_B64:-}" ]; then
+            echo "$FOLFY_KEYSTORE_B64" | base64 -d > folfy.keystore
+            echo "KEYSTORE_ARGS=--keystore folfy.keystore --keystore-alias ${FOLFY_KEY_ALIAS:-folfy} --keystore-password ${FOLFY_KEYSTORE_PASSWORD:-folfy} --key-password ${FOLFY_KEY_PASSWORD:-folfy}" >> "$GITHUB_ENV"
+            echo "using the secret keystore: the signature stays the same between builds"
           else
-            # Секретов подписи нет: build.sh сам сгенерирует debug-keystore.
-            rm -f "$SIGN_KEYSTORE"
+            echo "KEYSTORE_ARGS=" >> "$GITHUB_ENV"
+            echo "::warning::Секрета FOLFY_KEYSTORE_B64 нет — каждая сборка подписывается новым debug-ключом. Перед установкой новой сборки удаляйте старую. Как сделать подпись постоянной, написано в README."
           fi
-          ./scripts/build-android.sh armeabi-v7a
-          FOLFY_CLASS_PROFILE="$FOLFY_PROFILE" \
-          SO_FILE_ARM32="$GITHUB_WORKSPACE/dist/android/armeabi-v7a/libfolfy.so" \
-          cargo run --locked --release -- build \
-            --input-apk "$RUNNER_TEMP/tiktok.apk" --out-apk dist/Folfy.apk
-          for abi in arm64-v8a armeabi-v7a; do
-            unzip -p dist/Folfy.apk "lib/$abi/libfolfy.so" | cmp - "dist/android/$abi/libfolfy.so"
-          done
+        env:
+          FOLFY_KEYSTORE_B64: ${{ secrets.FOLFY_KEYSTORE_B64 }}
+          FOLFY_KEYSTORE_PASSWORD: ${{ secrets.FOLFY_KEYSTORE_PASSWORD }}
+          FOLFY_KEY_ALIAS: ${{ secrets.FOLFY_KEY_ALIAS }}
+          FOLFY_KEY_PASSWORD: ${{ secrets.FOLFY_KEY_PASSWORD }}
 
-      - name: Rename APK with build metadata
+      - name: Get the TikTok apk
         run: |
-          asset="Folfy-$TIKTOK_VERSION-${GITHUB_SHA:0:12}-$GITHUB_RUN_ID.apk"
-          cp dist/Folfy.apk "$RUNNER_TEMP/$asset"
-          echo "FOLFY_ASSET=$asset" >> "$GITHUB_ENV"
+          set -euo pipefail
+          # Закреплённая проверенная сборка: TikTok 47.9.3 (универсальный,
+          # md5 b68ac9cfd70bbb300afaf128a08a453e). На её байтах хуки мода
+          # проверены. Если ссылка перестанет отвечать — последняя версия
+          # TikTok с Aptoide, она обычно тоже собирается.
+          pinned="https://pool.apk.aptoide.com/appupdaterx/com-zhiliaoapp-musically-2024709030-77593750-b68ac9cfd70bbb300afaf128a08a453e.apk"
+          url="${{ inputs.apk_url }}"
+          if [ -n "$url" ]; then
+            echo "APK: по ссылке из формы запуска"
+            curl -fL --retry 3 --connect-timeout 30 -o tiktok.apk "$url"
+          elif [ -f tiktok.apk ] || [ -f Folfy/tiktok.apk ]; then
+            [ -f tiktok.apk ] || mv Folfy/tiktok.apk tiktok.apk
+            echo "APK: из репозитория"
+          elif curl -fL --retry 3 --connect-timeout 30 -o tiktok.apk "$pinned"; then
+            echo "APK: закреплённая проверенная версия TikTok 47.9.3 (Aptoide)"
+          else
+            rm -f tiktok.apk
+            echo "APK: закреплённая ссылка недоступна, беру последнюю версию TikTok с Aptoide"
+            latest=$(curl -fsS --max-time 30 'https://ws75.aptoide.com/api/7/app/get/package_name=com.zhiliaoapp.musically' | python3 -c "import json,sys; print(json.load(sys.stdin)['nodes']['meta']['data']['file']['path'])")
+            if [ -z "$latest" ] || [ "$latest" = "null" ]; then
+              echo "::error::Не удалось получить ссылку на APK TikTok. Положите файл tiktok.apk в корень репозитория и запустите снова."
+              exit 1
+            fi
+            curl -fL --retry 3 --connect-timeout 30 -o tiktok.apk "$latest"
+          fi
+          # это приложение, а не html-страница зеркала
+          [ "$(head -c 2 tiktok.apk)" = "PK" ] || { echo "::error::Полученный файл не APK. Проверьте ссылку или положите tiktok.apk в корень репозитория."; exit 1; }
+          ls -la tiktok.apk
 
-      - uses: actions/upload-artifact@v4
+      - name: Build Folfy
+        run: |
+          set -euo pipefail
+          # репозиторий, откуда мод потом читает обновления и бейджи
+          export FOLFY_REPO="${GITHUB_REPOSITORY}"
+          # на теге версия мода равна тегу: v1.0.1 -> 1.0.1
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            echo "${GITHUB_REF#refs/tags/v}" > VERSION
+          fi
+          chmod +x build.sh
+          args=(tiktok.apk)
+          if [ -n "${KEYSTORE_ARGS:-}" ]; then
+            read -r -a ks <<< "${KEYSTORE_ARGS}"
+            args+=("${ks[@]}")
+          fi
+          if [ -n "${ACCENT:-}" ]; then
+            args+=(--accent "$ACCENT")
+          fi
+          ./build.sh "${args[@]}"
+          # имя, под которым апдейтер ищет релиз: FolfyTikTok.apk
+          found=$(ls build/*.apk | head -1)
+          mv "$found" FolfyTikTok.apk
+          ls -la FolfyTikTok.apk
+        env:
+          ACCENT: ${{ inputs.accent }}
+
+      - name: Upload the apk
+        uses: actions/upload-artifact@v4
         with:
-          name: folfy-apk
-          path: ${{ runner.temp }}/${{ env.FOLFY_ASSET }}
+          name: FolfyTikTok
+          path: FolfyTikTok.apk
           if-no-files-found: error
-          compression-level: 0
-          retention-days: 30
 
-  publish:
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    concurrency:
-      group: folfy-release
-      cancel-in-progress: false
-    steps:
-      - name: Download built APK
-        uses: actions/download-artifact@v4
-        with:
-          name: folfy-apk
-
-      - name: Update autobuild release
+      - name: Release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          # version.json: пустой url означает «последний релизный ассет»,
+          # апдейтер сам подставит releases/latest/download/FolfyTikTok.apk
+          python3 - "$tag" <<'PY'
+          import json, pathlib, sys
+          tag = sys.argv[1].lstrip("v")
+          path = pathlib.Path("version.json")
+          data = json.loads(path.read_text(encoding="utf-8"))
+          data["version"] = tag
+          data["url"] = ""
+          path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                          encoding="utf-8")
+          PY
+          gh release create "$tag" FolfyTikTok.apk \
+            --title "Folfy TikTok $tag" \
+            --generate-notes
+          git config user.name "folfy-build"
+          git config user.email "actions@github.com"
+          git add version.json VERSION
+          git commit -m "Release $tag metadata" || echo "nothing to commit"
+          git push
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TIKTOK_VERSION: ${{ needs.build.outputs.tiktok-version }}
-        run: |
-          asset=$(ls Folfy-*.apk | head -n1)
-          test -s "$asset"
-          gh release view autobuild >/dev/null 2>&1 || \
-            gh release create autobuild --title "Folfy autobuild (TikTok $TIKTOK_VERSION)" \
-              --notes "Автоматическая сборка Folfy для TikTok $TIKTOK_VERSION. Устанавливается поверх официального TikTok (сначала удалить предыдущую версию мода)."
-          gh release upload autobuild "$asset" --clobber
-          # Оставляем на релизе только последнюю сборку.
-          gh api --paginate "repos/$GH_REPO/releases/tags/autobuild" | \
-            jq -r --arg keep "$asset" '.assets[] | select(.name != $keep and (.name | test("^Folfy-[0-9]+\\.[0-9]+\\.[0-9]+"))) | .name' | \
-            while read -r old; do gh release delete-asset autobuild "$old" --yes; done
